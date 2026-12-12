@@ -1,16 +1,18 @@
 from __future__ import annotations
-import io, re, json
-# Render redeploy marker: keep the production service aligned with main.
+import json
+import logging
+import os
+import re
 from html import unescape
 from urllib.request import Request as UrlRequest, urlopen
 from urllib.parse import quote
 from pathlib import Path
-from typing import Any
+from requests import Session
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 try:
     from youtube_transcript_api import YouTubeTranscriptApi
@@ -72,9 +74,10 @@ def direct_caption_fallback(vid: str, language: str):
 
 def ytdlp_caption_fallback(vid: str, language: str):
     if not yt_dlp: raise RuntimeError('yt-dlp is unavailable')
-    # The default web client increasingly requires a PO token on hosted IPs.
-    # Android still exposes caption tracks without requiring a user session.
     options = {
+        'socket_timeout': 6,
+        'retries': 0,
+        'extractor_retries': 0,
         'quiet': True,
         'no_warnings': True,
         'skip_download': True,
@@ -83,98 +86,116 @@ def ytdlp_caption_fallback(vid: str, language: str):
     }
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(f'https://www.youtube.com/watch?v={vid}', download=False)
-    tracks = info.get('subtitles') or info.get('automatic_captions') or {}
-    keys = list(tracks)
-    if not keys: raise RuntimeError('No yt-dlp captions')
-    key = language if language != 'auto' and language in tracks else next((k for k in ('en', 'zh-Hans', 'zh-Hant', 'zh-CN', 'zh-TW') if k in tracks), keys[0])
-    choices = sorted(tracks[key], key=lambda x: (x.get('ext') not in ('vtt', 'srv3', 'json3'), x.get('ext', '')))
-    sub = urlopen(UrlRequest(choices[0]['url'], headers={'User-Agent': 'Mozilla/5.0'}), timeout=20).read().decode('utf-8', 'ignore')
+    tracks = {**(info.get('automatic_captions') or {}), **(info.get('subtitles') or {})}
+    tracks.pop('live_chat', None)
+    key = choose_language(list(tracks), language)
+    for choice in tracks[key]:
+        if choice.get('ext') == 'vtt':
+            return read_vtt(choice['url']), key, list(tracks)
+    raise RuntimeError('Missing WebVTT track')
+
+
+def choose_language(keys, language):
+    if not keys:
+        raise RuntimeError('No captions')
+    if language == 'auto':
+        return next((k for k in ('en', 'zh-Hans', 'zh-Hant') if k in keys), keys[0])
+    if language in keys:
+        return language
+    match = next((k for k in keys if k.split('-')[0] == language.split('-')[0]), None)
+    if not match:
+        raise RuntimeError('Language unavailable')
+    return match
+
+
+def parse_vtt(raw):
+    def seconds(value):
+        total = 0
+        for part in value.split(':'):
+            total = total * 60 + float(part)
+        return total
+
+    clock = r'((?:\d{2,}:)?[0-5]\d:[0-5]\d\.\d{3})'
+    timing = re.compile(rf'^{clock}[ \t]+-->[ \t]+{clock}(?:[ \t].*)?$', re.M)
     items = []
-    for block in re.split(r'\n\s*\n', sub):
-        m = re.search(r'(\d{2}:\d{2}:\d{2}\.\d+)\s+-->\s+(\d{2}:\d{2}:\d{2}\.\d+)', block)
-        if not m: continue
-        text = re.sub(r'<[^>]+>', '', '\n'.join(block.splitlines()[2:])).strip()
-        if text:
-            def sec(v):
-                h,mn,s=v.split(':'); return int(h)*3600+int(mn)*60+float(s)
-            start,end=sec(m.group(1)),sec(m.group(2)); items.append({'text':unescape(text), 'start':start, 'duration':end-start})
-    if not items: raise RuntimeError('yt-dlp subtitle was empty')
-    return items, key, keys
+    for block in re.split(r'\n[ \t]*\n', raw.replace('\r\n', '\n').replace('\r', '\n')):
+        match = timing.search(block)
+        if not match or block.startswith('NOTE'):
+            continue
+        start, end = map(seconds, match.groups())
+        text = unescape(re.sub(r'<[^>]+>', '', block[match.end():]))
+        text = ' '.join(text.split())
+        if text and end > start:
+            items.append(dict(text=text, start=start, duration=end-start))
+    if not items:
+        raise RuntimeError('Empty WebVTT')
+    return items
+
+
+def read_vtt(url):
+    with urlopen(UrlRequest(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=10) as response:
+        return parse_vtt(response.read().decode('utf-8', 'replace'))
+
+
+def report_failure(provider, exc):
+    logging.warning('Caption source %s failed (%s, %s)', provider, type(exc).__name__, getattr(exc, 'code', '-'))
+
 
 def invidious_caption_fallback(vid: str, language: str):
-    """Use a public Invidious captions endpoint when YouTube blocks cloud IPs."""
-    instances = ('https://yt.chocolatemoo53.com', 'https://inv.nadeko.net', 'https://invidious.nerdvpn.de')
-    last_error = None
-    for base in instances:
+    for base in ('https://yt.chocolatemoo53.com', 'https://inv.nadeko.net', 'https://invidious.nerdvpn.de'):
         try:
-            listing = json.loads(urlopen(UrlRequest(f'{base}/api/v1/captions/{vid}', headers={'User-Agent': 'Mozilla/5.0'}), timeout=15).read().decode('utf-8'))
-            captions = listing.get('captions') or []
-            if language != 'auto':
-                captions = [c for c in captions if c.get('languageCode') == language]
-            else:
-                captions.sort(key=lambda c: (c.get('languageCode') not in ('en', 'zh-Hans', 'zh-Hant'), c.get('languageCode', '')))
-            if not captions: raise RuntimeError('No Invidious caption tracks')
-            track = captions[0]
-            label = quote(track.get('label', ''))
-            raw = urlopen(UrlRequest(f"{base}{track['url']}&fmt=vtt" if '?' in track['url'] else f"{base}{track['url']}?fmt=vtt", headers={'User-Agent': 'Mozilla/5.0'}), timeout=20).read().decode('utf-8', 'ignore')
-            items = []
-            for block in re.split(r'\n\s*\n', raw):
-                m = re.search(r'(\d{2}:\d{2}:\d{2}\.\d+)\s+-->\s+(\d{2}:\d{2}:\d{2}\.\d+)', block)
-                if not m: continue
-                # A VTT cue is timestamp on line 1 and text on line 2;
-                # unlike the yt-dlp blocks, there is no numeric cue index.
-                lines = [re.sub(r'<[^>]+>', '', x).strip() for x in block.splitlines()[1:] if x.strip()]
-                text = ' '.join(lines)
-                if text:
-                    def sec(v):
-                        h, mn, s = v.split(':'); return int(h) * 3600 + int(mn) * 60 + float(s)
-                    start, end = sec(m.group(1)), sec(m.group(2))
-                    items.append({'text': unescape(text), 'start': start, 'duration': end - start})
-            if items: return items, track.get('languageCode', language), [c.get('languageCode') for c in listing.get('captions', [])]
-            raise RuntimeError('Empty Invidious VTT')
+            url = f'{base}/api/v1/captions/{vid}'
+            with urlopen(UrlRequest(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=6) as response:
+                captions = json.load(response)['captions']
+            codes = [c['languageCode'] for c in captions]
+            key = choose_language(codes, language)
+            matches = [c for c in captions if c['languageCode'] == key]
+            for track in matches[:2]:
+                try:
+                    label = quote(track['label'], safe='')
+                    return read_vtt(f'{url}?label={label}&fmt=vtt'), key, codes
+                except Exception as exc:
+                    report_failure(base, exc)
         except Exception as exc:
-            last_error = exc
-    raise RuntimeError(f'Invidious fallback failed: {last_error}')
+            report_failure(base, exc)
+    raise RuntimeError('Caption services unavailable')
+
+
+class CaptionSession(Session):
+    def request(self, *args, **kwargs):
+        kwargs.setdefault('timeout', 7)
+        return super().request(*args, **kwargs)
+
+
+def library_captions(vid, language):
+    with CaptionSession() as session:
+        tracks = list(YouTubeTranscriptApi(http_client=session).list(vid))
+        codes = [track.language_code for track in tracks]
+        key = choose_language(codes, language)
+        track = next(t for t in tracks if t.language_code == key)
+        return [dict(text=x.text, start=x.start, duration=x.duration) for x in track.fetch() if x.text.strip()], key, codes
+
 
 def get_items(vid: str, language: str):
-    if not YouTubeTranscriptApi: raise HTTPException(503, 'Transcript dependency is unavailable. Run install.ps1.')
-    try:
-        api = YouTubeTranscriptApi()
-        tracks = list(api.list(vid))
-        if not tracks: raise RuntimeError('No caption tracks')
-        if language == 'auto':
-            preferred = next((t for t in tracks if t.language_code in ('en', 'zh-Hans', 'zh-Hant')), tracks[0])
-        else:
-            preferred = next((t for t in tracks if t.language_code == language), None)
-            if preferred is None: raise RuntimeError('Requested language is unavailable')
-        fetched = preferred.fetch()
-        return [{'text': x.text, 'start': x.start, 'duration': x.duration} for x in fetched], preferred.language_code, [t.language_code for t in tracks]
-    except Exception:
+    for provider in (library_captions, invidious_caption_fallback, direct_caption_fallback, ytdlp_caption_fallback):
         try:
-            api = YouTubeTranscriptApi()
-            fetched = api.fetch(vid, languages=[language] if language != 'auto' else ['en', 'zh-Hans', 'zh-Hant'])
-            return [{'text': x.text, 'start': x.start, 'duration': x.duration} for x in fetched], getattr(fetched, 'language_code', language), []
-        except Exception:
-            try:
-                return invidious_caption_fallback(vid, language)
-            except Exception:
-                try:
-                    return direct_caption_fallback(vid, language)
-                except Exception:
-                    try:
-                        return ytdlp_caption_fallback(vid, language)
-                    except Exception:
-                        raise HTTPException(404, 'No accessible transcript was found. Check the URL, captions, or try an authorised local audio file.')
+            items, lang, available = provider(vid, language)
+            if items:
+                return items, lang, available, provider.__name__
+        except Exception as exc:
+            report_failure(provider.__name__, exc)
+    raise HTTPException(503, 'Could not retrieve captions. Check the video and language or try again later.')
+
 
 @app.post('/api/extract')
 def extract(req: ExtractRequest):
     vid = video_id(req.url)
-    items, lang, available = get_items(vid, req.language)
+    items, lang, available, source = get_items(vid, req.language)
     original = '\n'.join(i['text'] for i in items)
     display = '\n\n'.join(clean_text(i['text'], lang, req.remove_fillers) for i in items) if req.add_paragraphs else ' '.join(clean_text(i['text'], lang, req.remove_fillers) for i in items)
     if req.include_timestamps:
         display = '\n'.join(f'[{timestamp(i["start"])}] {clean_text(i["text"], lang, req.remove_fillers)}' for i in items)
-    return {'video_id': vid, 'video_url': f'https://www.youtube.com/watch?v={vid}', 'title': 'Transcript ready', 'channel': 'YouTube', 'thumbnail': f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg', 'language': lang, 'available_languages': available, 'items': items, 'original': original, 'transcript': display, 'word_count': len(display.split())}
+    return {'source': source, 'video_id': vid, 'video_url': f'https://www.youtube.com/watch?v={vid}', 'title': 'Transcript ready', 'channel': 'YouTube', 'thumbnail': f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg', 'language': lang, 'available_languages': available, 'items': items, 'original': original, 'transcript': display, 'word_count': len(display.split())}
 
 @app.post('/api/transcribe-local')
 async def transcribe_local(request: Request):
@@ -192,7 +213,7 @@ async def transcribe_local(request: Request):
         temp.unlink(missing_ok=True)
 
 @app.get('/api/health')
-def health(): return {'ok': True}
+def health(): return {'ok': True, 'revision': os.getenv('RENDER_GIT_COMMIT', '')[:8]}
 
 frontend = Path(__file__).parent.parent / 'frontend' / 'dist'
 if frontend.exists(): app.mount('/', StaticFiles(directory=frontend, html=True), name='frontend')

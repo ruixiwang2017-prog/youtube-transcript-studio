@@ -1,0 +1,12 @@
+tmp/
+output/
+make_*pdf.py
+.venv/
+.openai/
+frontend/node_modules/
+frontend/dist/
+dist/
+**/__pycache__/
+*.pyc
+**/.upload-*
+tests/
